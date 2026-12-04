@@ -389,7 +389,10 @@ bool susfs_is_inode_sus_path(struct inode *inode) {
 /* sus_mount */
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 static DEFINE_SPINLOCK(susfs_spin_lock_sus_mount);
-bool susfs_hide_sus_mnts_for_non_su_procs = true; // hide sus mounts for all processes by default
+/* 2.4 keeps this off by default so zygote/zygisk can pick up the sus mounts
+ * before userspace enables the hiding for non-su processes.
+ */
+bool susfs_hide_sus_mnts_for_non_su_procs = false;
 
 void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info) {
 	struct st_susfs_hide_sus_mnts_for_non_su_procs info = {0};
@@ -1320,14 +1323,16 @@ int susfs_open_redirect_spoof_show_map_vma_srcu(struct inode *inode, unsigned lo
 }
 #endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 
+#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 /* Compatibility helper used by fs/namei.c for open-time redirection. */
-struct filename* susfs_get_redirected_path(unsigned long ino) {
+struct filename* susfs_get_redirected_path(unsigned long ino, dev_t dev) {
 	struct st_susfs_open_redirect_hlist *entry;
 	struct filename *name = ERR_PTR(-ENOENT);
 	int srcu_idx = srcu_read_lock(&susfs_srcu_open_redirect);
 
 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, ino) {
-		if (!entry->reversed_lookup_only && entry->target_ino == ino) {
+		if (!entry->reversed_lookup_only && entry->target_ino == ino &&
+		    entry->target_dev == dev) {
 			SUSFS_LOGI("Redirect for ino: %lu\n", ino);
 			name = getname_kernel(entry->info.redirected_pathname);
 			break;
@@ -1336,6 +1341,7 @@ struct filename* susfs_get_redirected_path(unsigned long ino) {
 	srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
 	return name;
 }
+#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 
 
 

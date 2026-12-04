@@ -261,7 +261,7 @@ int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
 /* open_redirect */
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 void susfs_add_open_redirect(void __user **user_info);
-struct filename* susfs_get_redirected_path(unsigned long ino);
+struct filename* susfs_get_redirected_path(unsigned long ino, dev_t dev);
 struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode);
 int susfs_open_redirect_spoof_vfs_readlink(struct inode *inode, char __user *buffer, int buflen);
 int susfs_open_redirect_spoof_do_proc_readlink(struct inode *inode, char *tmp_buf, int buflen);
