@@ -20,6 +20,11 @@
 #include "internal.h"
 #include "fd.h"
 
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+extern void susfs_sus_kstat_spoof_proc_fd_seq_show(int *out_target_mnt_id,
+		unsigned long *out_target_ino, dev_t target_dev);
+#endif
+
 static int seq_show(struct seq_file *m, void *v)
 {
 	struct files_struct *files = NULL;
@@ -67,6 +72,8 @@ static int seq_show(struct seq_file *m, void *v)
 		struct path path;
 		char *pathname = kmalloc(PAGE_SIZE, GFP_KERNEL);
 		char *dpath;
+		unsigned long ino;
+		int spoofed_mnt_id;
 
 		for (; mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent) { }
 
@@ -80,10 +87,16 @@ static int seq_show(struct seq_file *m, void *v)
 		if (kern_path(dpath, 0, &path)) {
 			goto out_free_pathname;
 		}
+		ino = path.dentry->d_inode->i_ino;
+		spoofed_mnt_id = mnt->mnt_id;
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+		if (unlikely(path.dentry->d_inode->i_mapping->flags & BIT_SUS_KSTAT))
+			susfs_sus_kstat_spoof_proc_fd_seq_show(&spoofed_mnt_id, &ino,
+					path.dentry->d_inode->i_sb->s_dev);
+#endif
 		seq_printf(m, "pos:\t%lli\nflags:\t0%o\nmnt_id:\t%i\nino:\t%lu\n",
 				(long long)file->f_pos, f_flags,
-				mnt->mnt_id,
-				path.dentry->d_inode->i_ino);
+				spoofed_mnt_id, ino);
 		path_put(&path);
 		kfree(pathname);
 		goto bypass_orig_flow;
@@ -96,8 +109,6 @@ out_seq_printf:
 		struct inode *inode = file_inode(file);
 		unsigned long ino = inode->i_ino;
 		int mnt_id = mnt->mnt_id;
-		extern void susfs_sus_kstat_spoof_proc_fd_seq_show(int *out_target_mnt_id,
-				unsigned long *out_target_ino, dev_t target_dev);
 
 		if (unlikely(inode->i_mapping->flags & BIT_SUS_KSTAT))
 			susfs_sus_kstat_spoof_proc_fd_seq_show(&mnt_id, &ino, inode->i_sb->s_dev);

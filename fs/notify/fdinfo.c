@@ -89,6 +89,11 @@ static void show_mark_fhandle(struct seq_file *m, struct inode *inode)
 
 #ifdef CONFIG_INOTIFY_USER
 
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+extern void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino,
+		dev_t *out_target_dev);
+#endif
+
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark, struct file *file)
 #else
@@ -115,6 +120,8 @@ static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
 			struct path path;
 			char *pathname = kmalloc(PAGE_SIZE, GFP_KERNEL);
 			char *dpath;
+			unsigned long ino;
+			dev_t dev;
 			if (!pathname) {
 				goto out_seq_printf;
 			}
@@ -125,8 +132,14 @@ static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
 			if (kern_path(dpath, 0, &path)) {
 				goto out_free_pathname;
 			}
+			ino = path.dentry->d_inode->i_ino;
+			dev = path.dentry->d_inode->i_sb->s_dev;
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+			if (unlikely(path.dentry->d_inode->i_mapping->flags & BIT_SUS_KSTAT))
+				susfs_sus_kstat_spoof_inotify_fdinfo(&ino, &dev);
+#endif
 			seq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",
-					inode_mark->wd, path.dentry->d_inode->i_ino, path.dentry->d_inode->i_sb->s_dev,
+					inode_mark->wd, ino, dev,
 					inotify_mark_user_mask(mark));
 			show_mark_fhandle(m, path.dentry->d_inode);
 			seq_putc(m, '\n');
@@ -144,7 +157,6 @@ out_seq_printf:
 			unsigned long spoofed_ino = inode->i_ino;
 			dev_t spoofed_dev = inode->i_sb->s_dev;
 
-			extern void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino, dev_t *out_target_dev);
 			susfs_sus_kstat_spoof_inotify_fdinfo(&spoofed_ino, &spoofed_dev);
 			seq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",
 				   inode_mark->wd, spoofed_ino, spoofed_dev,
