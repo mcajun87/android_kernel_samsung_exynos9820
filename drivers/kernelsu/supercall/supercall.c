@@ -136,6 +136,7 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 		if (cmd == CMD_SUSFS_ADD_SUS_PATH) { susfs_add_sus_path(arg); return 0; }
 		if (cmd == CMD_SUSFS_ADD_SUS_PATH_LOOP) { susfs_add_sus_path_loop(arg); return 0; }
+		if (cmd == CMD_SUSFS_SET_SUS_PATH_UID_FILTER) { susfs_set_sus_path_uid_filter(arg); return 0; }
 		if (cmd == CMD_SUSFS_SET_ANDROID_DATA_ROOT_PATH) { susfs_set_i_state_on_external_dir(arg); return 0; }
 		if (cmd == CMD_SUSFS_SET_SDCARD_ROOT_PATH) { susfs_set_i_state_on_external_dir(arg); return 0; }
 #endif
