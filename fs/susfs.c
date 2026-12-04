@@ -60,6 +60,223 @@ bool susfs_starts_with(const char *str, const char *prefix) {
     return true;
 }
 
+/* app package name -> uid helpers, shared by the uid filters */
+#if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER)
+/*
+ * Switches the current task to the KernelSU selinux domain so that it can
+ * read /data/system/packages.list. Returns a copy of the original
+ * credentials on success, NULL on failure.
+ */
+static struct cred *susfs_switch_to_ksu_domain(void) {
+	struct cred *orig_cred = NULL;
+	struct cred *cred = NULL;
+
+	orig_cred = prepare_creds();
+	if (!orig_cred) {
+		SUSFS_LOGE("failed to prepare creds!\n");
+		return NULL;
+	}
+
+	cred = prepare_creds();
+	if (!cred) {
+		SUSFS_LOGE("failed to prepare creds!\n");
+		abort_creds(orig_cred);
+		return NULL;
+	}
+
+	setup_selinux("u:r:ksu:s0", cred);
+	commit_creds(cred);
+
+	if (!susfs_is_current_ksu_domain()) {
+		SUSFS_LOGE("domain is not ksu, restoring the original creds\n");
+		commit_creds(orig_cred);
+		return NULL;
+	}
+
+	return orig_cred;
+}
+
+static void susfs_restore_creds(struct cred *orig_cred) {
+	if (!orig_cred)
+		return;
+
+	commit_creds(orig_cred);
+}
+
+/*
+ * Checks whether the given string is a valid app package name.
+ */
+static bool susfs_is_valid_sus_path_app_name(const char *app_name) {
+	const char *p = app_name;
+	size_t len = strlen(app_name);
+
+	if (len == 0 || len > 255)
+		return false;
+
+	/* reject the relative paths to prevent any path traversal */
+	if (!strcmp(app_name, ".") || !strcmp(app_name, ".."))
+		return false;
+
+	for (; *p != '\0'; p++) {
+		if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+			(*p >= '0' && *p <= '9') || *p == '.' || *p == '_')
+			continue;
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * Resolves the uid of the given app package name from
+ * /data/system/packages.list. Returns 0 on success, a negative errno on
+ * failure.
+ */
+static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
+	struct file *fp;
+	char *buf = NULL;
+	char *line, *tmp, *p;
+	char *pkg_name, *uid_str;
+	loff_t pos = 0;
+	size_t size;
+	unsigned long val;
+	int ret = -ENOENT;
+
+	if (!app_name || !*app_name || !uid)
+		return -EINVAL;
+
+	if (!susfs_is_valid_sus_path_app_name(app_name))
+		return -EINVAL;
+
+	fp = filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0);
+	if (IS_ERR(fp)) {
+		ret = PTR_ERR(fp);
+		SUSFS_LOGE("failed to open /data/system/packages.list: %d\n", ret);
+		return ret;
+	}
+
+	size = i_size_read(file_inode(fp));
+	if (size <= 0 || size > (4 * 1024 * 1024)) {
+		filp_close(fp, NULL);
+		return -EFBIG;
+	}
+
+	buf = vmalloc(size + 1);
+	if (!buf) {
+		filp_close(fp, NULL);
+		return -ENOMEM;
+	}
+	buf[size] = '\0';
+
+	ret = kernel_read(fp, buf, size, &pos);
+	filp_close(fp, NULL);
+	if (ret != (int)size) {
+		vfree(buf);
+		return -EIO;
+	}
+
+	line = buf;
+	while (line && *line) {
+		p = strchr(line, '\n');
+		if (p) {
+			*p = '\0';
+			tmp = p + 1;
+		} else {
+			tmp = NULL;
+		}
+
+		if (*line == '\0' || *line == '\r') {
+			line = tmp;
+			continue;
+		}
+
+		/* packages.list format: <package> <uid> <gid> ... */
+		pkg_name = strsep(&line, " \t");
+		if (!pkg_name || *pkg_name == '\0') {
+			line = tmp;
+			continue;
+		}
+
+		uid_str = strsep(&line, " \t");
+		if (!uid_str || *uid_str == '\0') {
+			line = tmp;
+			continue;
+		}
+
+		if (!strcmp(pkg_name, app_name)) {
+			if (kstrtoul(uid_str, 10, &val)) {
+				vfree(buf);
+				return -EINVAL;
+			}
+
+			*uid = (uid_t)val % 100000;
+
+			vfree(buf);
+
+			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
+				*uid > SUSFS_UID_FILTER_MAX_UID)
+				return -EINVAL;
+
+			return 0;
+		}
+
+		line = tmp;
+	}
+
+	vfree(buf);
+	return -ENOENT;
+}
+
+/*
+ * Parses the comma separated list of app package names, resolves the uid of
+ * every app and maps the uids into the given bitmap. The string is modified
+ * while it is being parsed. If 'skip_failed' is true the apps whose uid
+ * cannot be resolved (uninstalled) are skipped, otherwise an error is
+ * returned.
+ */
+static int susfs_parse_sus_path_app_names(char *app_str, unsigned long *bits, bool skip_failed) {
+	char *token = NULL;
+	char *saveptr = app_str;
+	uid_t uid = 0;
+	int ret;
+
+	while ((token = strsep(&saveptr, ",")) != NULL) {
+		token = strim(token);
+		if (*token == '\0') {
+			/* tolerate the empty items, e.g., "com.foo,,com.bar" */
+			continue;
+		}
+
+		if (!susfs_is_valid_sus_path_app_name(token)) {
+			SUSFS_LOGE("invalid app name '%s'\n", token);
+			return -EINVAL;
+		}
+
+		ret = susfs_resolve_sus_path_app_uid(token, &uid);
+		if (ret) {
+			if (skip_failed)
+				continue;
+			return ret;
+		}
+
+		if (uid < SUSFS_UID_FILTER_MIN_UID || uid > SUSFS_UID_FILTER_MAX_UID) {
+			SUSFS_LOGE("the uid %u of the app '%s' is out of the allowed range [%d, %d]\n",
+						uid, token, SUSFS_UID_FILTER_MIN_UID,
+						SUSFS_UID_FILTER_MAX_UID);
+			if (!skip_failed)
+				return -EINVAL;
+			continue;
+		}
+
+		set_bit(uid - SUSFS_UID_FILTER_MIN_UID, bits);
+		SUSFS_LOGI("app_name '%s', uid '%u' is now added to the uid filter bitmap\n", token, uid);
+	}
+
+	return 0;
+}
+
+#endif // shared uid filter helpers
+
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 static DEFINE_SPINLOCK(susfs_spin_lock_sus_path);
@@ -417,219 +634,6 @@ static char *susfs_sus_path_app_strings = NULL;
 /* Ensures that only one resolving thread runs at a time */
 static atomic_t susfs_sus_path_app_strings_running = ATOMIC_INIT(0);
 
-/*
- * Switches the current task to the KernelSU selinux domain so that it can
- * read /data/system/packages.list. Returns a copy of the original
- * credentials on success, NULL on failure.
- */
-static struct cred *susfs_switch_to_ksu_domain(void) {
-	struct cred *orig_cred = NULL;
-	struct cred *cred = NULL;
-
-	orig_cred = prepare_creds();
-	if (!orig_cred) {
-		SUSFS_LOGE("failed to prepare creds!\n");
-		return NULL;
-	}
-
-	cred = prepare_creds();
-	if (!cred) {
-		SUSFS_LOGE("failed to prepare creds!\n");
-		abort_creds(orig_cred);
-		return NULL;
-	}
-
-	setup_selinux("u:r:ksu:s0", cred);
-	commit_creds(cred);
-
-	if (!susfs_is_current_ksu_domain()) {
-		SUSFS_LOGE("domain is not ksu, restoring the original creds\n");
-		commit_creds(orig_cred);
-		return NULL;
-	}
-
-	return orig_cred;
-}
-
-static void susfs_restore_creds(struct cred *orig_cred) {
-	if (!orig_cred)
-		return;
-
-	commit_creds(orig_cred);
-}
-
-/*
- * Checks whether the given string is a valid app package name.
- */
-static bool susfs_is_valid_sus_path_app_name(const char *app_name) {
-	const char *p = app_name;
-	size_t len = strlen(app_name);
-
-	if (len == 0 || len > 255)
-		return false;
-
-	/* reject the relative paths to prevent any path traversal */
-	if (!strcmp(app_name, ".") || !strcmp(app_name, ".."))
-		return false;
-
-	for (; *p != '\0'; p++) {
-		if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-			(*p >= '0' && *p <= '9') || *p == '.' || *p == '_')
-			continue;
-		return false;
-	}
-
-	return true;
-}
-
-/*
- * Resolves the uid of the given app package name from
- * /data/system/packages.list. Returns 0 on success, a negative errno on
- * failure.
- */
-static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
-	struct file *fp;
-	char *buf = NULL;
-	char *line, *tmp, *p;
-	char *pkg_name, *uid_str;
-	loff_t pos = 0;
-	size_t size;
-	unsigned long val;
-	int ret = -ENOENT;
-
-	if (!app_name || !*app_name || !uid)
-		return -EINVAL;
-
-	if (!susfs_is_valid_sus_path_app_name(app_name))
-		return -EINVAL;
-
-	fp = filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0);
-	if (IS_ERR(fp)) {
-		ret = PTR_ERR(fp);
-		SUSFS_LOGE("failed to open /data/system/packages.list: %d\n", ret);
-		return ret;
-	}
-
-	size = i_size_read(file_inode(fp));
-	if (size <= 0 || size > (4 * 1024 * 1024)) {
-		filp_close(fp, NULL);
-		return -EFBIG;
-	}
-
-	buf = vmalloc(size + 1);
-	if (!buf) {
-		filp_close(fp, NULL);
-		return -ENOMEM;
-	}
-	buf[size] = '\0';
-
-	ret = kernel_read(fp, buf, size, &pos);
-	filp_close(fp, NULL);
-	if (ret != (int)size) {
-		vfree(buf);
-		return -EIO;
-	}
-
-	line = buf;
-	while (line && *line) {
-		p = strchr(line, '\n');
-		if (p) {
-			*p = '\0';
-			tmp = p + 1;
-		} else {
-			tmp = NULL;
-		}
-
-		if (*line == '\0' || *line == '\r') {
-			line = tmp;
-			continue;
-		}
-
-		/* packages.list format: <package> <uid> <gid> ... */
-		pkg_name = strsep(&line, " \t");
-		if (!pkg_name || *pkg_name == '\0') {
-			line = tmp;
-			continue;
-		}
-
-		uid_str = strsep(&line, " \t");
-		if (!uid_str || *uid_str == '\0') {
-			line = tmp;
-			continue;
-		}
-
-		if (!strcmp(pkg_name, app_name)) {
-			if (kstrtoul(uid_str, 10, &val)) {
-				vfree(buf);
-				return -EINVAL;
-			}
-
-			*uid = (uid_t)val % 100000;
-
-			vfree(buf);
-
-			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
-				*uid > SUSFS_UID_FILTER_MAX_UID)
-				return -EINVAL;
-
-			return 0;
-		}
-
-		line = tmp;
-	}
-
-	vfree(buf);
-	return -ENOENT;
-}
-
-/*
- * Parses the comma separated list of app package names, resolves the uid of
- * every app and maps the uids into the given bitmap. The string is modified
- * while it is being parsed. If 'skip_failed' is true the apps whose uid
- * cannot be resolved (uninstalled) are skipped, otherwise an error is
- * returned.
- */
-static int susfs_parse_sus_path_app_names(char *app_str, unsigned long *bits, bool skip_failed) {
-	char *token = NULL;
-	char *saveptr = app_str;
-	uid_t uid = 0;
-	int ret;
-
-	while ((token = strsep(&saveptr, ",")) != NULL) {
-		token = strim(token);
-		if (*token == '\0') {
-			/* tolerate the empty items, e.g., "com.foo,,com.bar" */
-			continue;
-		}
-
-		if (!susfs_is_valid_sus_path_app_name(token)) {
-			SUSFS_LOGE("invalid app name '%s'\n", token);
-			return -EINVAL;
-		}
-
-		ret = susfs_resolve_sus_path_app_uid(token, &uid);
-		if (ret) {
-			if (skip_failed)
-				continue;
-			return ret;
-		}
-
-		if (uid < SUSFS_UID_FILTER_MIN_UID || uid > SUSFS_UID_FILTER_MAX_UID) {
-			SUSFS_LOGE("the uid %u of the app '%s' is out of the allowed range [%d, %d]\n",
-						uid, token, SUSFS_UID_FILTER_MIN_UID,
-						SUSFS_UID_FILTER_MAX_UID);
-			if (!skip_failed)
-				return -EINVAL;
-			continue;
-		}
-
-		set_bit(uid - SUSFS_UID_FILTER_MIN_UID, bits);
-		SUSFS_LOGI("app_name '%s', uid '%u' is now added to sus_path_uid_filter_bitmap\n", token, uid);
-	}
-
-	return 0;
-}
-
 void susfs_set_sus_path_uid_filter(void __user **user_info) {
 	struct st_susfs_sus_path_uid_filter *info = NULL;
 	struct susfs_sus_path_uid_filter_bitmap *new_bitmap = NULL;
@@ -842,6 +846,223 @@ bool susfs_is_uid_allowed_for_sus_path(uid_t uid) {
 
 
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+
+
+/* priority uid filter */
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+/*****************************************/
+/* getpriority uid filter (bitmap)       */
+/*****************************************/
+/*
+ * The uids that are hidden from apps that abuse getpriority/setpriority and
+ * ioprio_get/ioprio_set to find out which other uids exist. Only uids in
+ * [SUSFS_UID_FILTER_MIN_UID, SUSFS_UID_FILTER_MAX_UID] are representable.
+ */
+struct susfs_priority_uid_filter_bitmap {
+	struct rcu_head                 rcu;
+	unsigned long                   bits[SUSFS_UID_FILTER_BITMAP_LEN];
+};
+
+static struct susfs_priority_uid_filter_bitmap __rcu *priority_uid_filter_bitmap;
+static DEFINE_MUTEX(susfs_mutex_lock_priority_uid_filter);
+/*
+ * The app package names of the apps that are currently filtered. Kept so the
+ * uids can be resolved again when an app is installed, uninstalled or
+ * reinstalled (a reinstall changes its uid).
+ * Protected by susfs_mutex_lock_priority_uid_filter.
+ */
+static char *susfs_priority_app_strings = NULL;
+/* Ensures that only one resolving thread runs at a time */
+static atomic_t susfs_priority_app_strings_running = ATOMIC_INIT(0);
+
+void susfs_set_priority_uid_filter(void __user **user_info) {
+	struct st_susfs_priority_uid_filter *info = NULL;
+	struct susfs_priority_uid_filter_bitmap *new_bitmap = NULL;
+	struct susfs_priority_uid_filter_bitmap *old_bitmap = NULL;
+	char *new_app_strings = NULL;
+	struct cred *orig_cred = NULL;
+	size_t app_str_len = 0;
+	int err = 0;
+	static bool is_priority_filter_set_before = false;
+
+	info = kvmalloc(sizeof(*info), GFP_KERNEL | __GFP_ZERO);
+	if (!info) {
+		err = -ENOMEM;
+		goto out_copy_to_user;
+	}
+
+	if (copy_from_user(info, (struct st_susfs_priority_uid_filter __user*)*user_info, sizeof(*info))) {
+		err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!memchr(info->app_strings, '\0', sizeof(info->app_strings))) {
+		SUSFS_LOGE("the app names string is not null terminated\n");
+		err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
+	if (*info->app_strings == '\0') {
+		SUSFS_LOGE("the app names string cannot be empty\n");
+		err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
+	app_str_len = strlen(info->app_strings);
+
+	new_app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
+	if (!new_app_strings) {
+		err = -ENOMEM;
+		goto out_copy_to_user;
+	}
+	memcpy(new_app_strings, info->app_strings, app_str_len + 1);
+
+	new_bitmap = (struct susfs_priority_uid_filter_bitmap *)kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
+	if (!new_bitmap) {
+		err = -ENOMEM;
+		goto out_free_new_app_strings;
+	}
+
+	orig_cred = susfs_switch_to_ksu_domain();
+	if (!orig_cred) {
+		err = -EINVAL;
+		goto out_free_new_bitmap;
+	}
+
+	if (is_priority_filter_set_before)
+		SUSFS_LOGI("renewing the priority uid filter\n");
+	err = susfs_parse_sus_path_app_names(info->app_strings, new_bitmap->bits, true);
+
+	susfs_restore_creds(orig_cred);
+	orig_cred = NULL;
+
+	if (err)
+		goto out_free_new_bitmap;
+
+	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
+	old_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
+	rcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);
+	new_bitmap = NULL;
+	kvfree(susfs_priority_app_strings);
+	susfs_priority_app_strings = new_app_strings;
+	new_app_strings = NULL;
+	if (!is_priority_filter_set_before)
+		is_priority_filter_set_before = true;
+	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
+	/* 4.14's kfree_rcu() dereferences its argument, so filter NULL out */
+	synchronize_rcu();
+	if (old_bitmap)
+		kfree(old_bitmap);
+
+	SUSFS_LOGI("the priority uid filter is set\n");
+	err = 0;
+
+out_free_new_bitmap:
+	if (new_bitmap)
+		kfree(new_bitmap);
+out_free_new_app_strings:
+	if (new_app_strings)
+		kvfree(new_app_strings);
+out_copy_to_user:
+	if (copy_to_user(&((struct st_susfs_priority_uid_filter __user*)*user_info)->err, &err, sizeof(err))) {
+		err = -EFAULT;
+	}
+	SUSFS_LOGI("CMD_SUSFS_SET_PRIORITY_UID_FILTER -> ret: %d\n", err);
+	if (info)
+		kvfree(info);
+}
+
+static int susfs_priority_app_strings_worker(void *data) {
+	struct susfs_priority_uid_filter_bitmap *new_bitmap = NULL;
+	struct susfs_priority_uid_filter_bitmap *old_bitmap = NULL;
+	struct cred *orig_cred = NULL;
+	char *app_strings = NULL;
+	size_t app_str_len = 0;
+	int ret = 0;
+
+	orig_cred = susfs_switch_to_ksu_domain();
+	if (!orig_cred)
+		goto out;
+
+	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
+	if (susfs_priority_app_strings) {
+		app_str_len = strlen(susfs_priority_app_strings);
+		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
+		if (app_strings)
+			memcpy(app_strings, susfs_priority_app_strings, app_str_len + 1);
+	}
+	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
+
+	if (!app_strings)
+		goto out_restore_creds;
+
+	new_bitmap = (struct susfs_priority_uid_filter_bitmap *)kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
+	if (!new_bitmap)
+		goto out_restore_creds;
+
+	ret = susfs_parse_sus_path_app_names(app_strings, new_bitmap->bits, true);
+	if (ret)
+		goto out_restore_creds;
+
+	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
+	old_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
+	rcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);
+	new_bitmap = NULL;
+	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
+	synchronize_rcu();
+	if (old_bitmap)
+		kfree(old_bitmap);
+
+	SUSFS_LOGI("the uids of the priority uid filter are resolved again\n");
+
+out_restore_creds:
+	susfs_restore_creds(orig_cred);
+	orig_cred = NULL;
+out:
+	if (new_bitmap)
+		kfree(new_bitmap);
+	if (app_strings)
+		kvfree(app_strings);
+	atomic_set(&susfs_priority_app_strings_running, 0);
+
+	return ret;
+}
+
+void susfs_parse_priority_app_strings(void) {
+	if (atomic_cmpxchg(&susfs_priority_app_strings_running, 0, 1))
+		return;
+
+	if (IS_ERR(kthread_run(susfs_priority_app_strings_worker, NULL, "susfs_prio_appstr"))) {
+		atomic_set(&susfs_priority_app_strings_running, 0);
+		SUSFS_LOGE("failed to create the thread susfs_priority_app_strings\n");
+	}
+}
+
+/*
+ * Lockless lookup for the priority syscall hooks. Returns true if the uid
+ * must be hidden from the caller.
+ */
+bool susfs_is_priority_uid_filtered(uid_t uid) {
+	struct susfs_priority_uid_filter_bitmap *bitmap;
+	uid_t app_id = uid % 100000;
+
+	if (app_id < SUSFS_UID_FILTER_MIN_UID ||
+		app_id > SUSFS_UID_FILTER_MAX_UID)
+		return false;
+
+	rcu_read_lock();
+	bitmap = rcu_dereference(priority_uid_filter_bitmap);
+	if (likely(bitmap)) {
+		if (test_bit(app_id - SUSFS_UID_FILTER_MIN_UID, bitmap->bits)) {
+			rcu_read_unlock();
+			return true;
+		}
+	}
+
+	rcu_read_unlock();
+	return false;
+}
+#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 
 /* sus_mount */
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT

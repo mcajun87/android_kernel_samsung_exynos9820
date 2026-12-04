@@ -12,7 +12,7 @@
 #include "throne_tracker.h"
 #include "runtime/ksud_boot.h"
 #include "compat/kernel_compat.h" // TWA_RESUME on < 5.7
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+#if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER)
 #include <linux/susfs.h>
 #endif
 
@@ -48,6 +48,9 @@ static void ksu_track_throne_tw_func(struct callback_head *cb)
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	/* an app may have been installed/uninstalled: refresh the uid filter */
 	susfs_parse_sus_path_app_strings();
+#endif
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+	susfs_parse_priority_app_strings();
 #endif
 }
 

@@ -153,4 +153,13 @@ config KSU_SUSFS_SUS_MAP
 	default y
 	help
 	  - Allow hiding mmapped real file from /proc/<pid>/[maps|smaps|smaps_rollup|map_files|mem|pagemap]
+
+config KSU_SUSFS_PRIORITY_UID_FILTER
+	bool "Enable to hide user-defined uids from getpriority/setpriority/ioprio_get/ioprio_set"
+	depends on KSU_SUSFS
+	default y
+	help
+	  - Allow hiding user-defined uids from syscalls like getpriority/setpriority/ioprio_get/ioprio_set,
+	    so apps cannot probe which uids exist by walking the app uid range.
+	  - Effective on all processes with uid >= 10000.
 endmenu
