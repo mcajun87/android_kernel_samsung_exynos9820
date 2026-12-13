@@ -1,0 +1,116 @@
+name: sync-susfs-2.4-port
+
+# susfs-2.4-port 专属同步：
+#   1) 基线合并：把本仓库 lineage-24.0-ksu 合进来（2026-12 之前这一步混在 sync.yml 里，
+#      它一挂整个 sync 就红，所以拆开）；
+#   2) 版本体检：读本地固定的 KSU / SUSFS 版本，跟上游 KernelSU-Next 最新 tag 对一下，
+#      结果写进 job summary。KSU 是 vendored 进来的（drivers/kernelsu，非 submodule），
+#      上游结构不同，所以这里只报不自动合并，避免把 4.14 树带崩。
+
+on:
+  schedule:
+    - cron: '30 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-susfs-2.4-port
+  cancel-in-progress: false
+
+jobs:
+  sync-base:
+    name: 合并 lineage-24.0-ksu → susfs-2.4-port
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: susfs-2.4-port
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge base and push
+        run: |
+          set -uo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git fetch --quiet origin "+refs/heads/lineage-24.0-ksu:refs/remotes/upstream/lineage-24.0-ksu"; then
+            echo "::error::fetch origin/lineage-24.0-ksu failed"
+            exit 1
+          fi
+
+          before=$(git rev-parse HEAD)
+          behind=$(git rev-list --count "HEAD..refs/remotes/upstream/lineage-24.0-ksu" 2>/dev/null || echo '?')
+          echo "落后 lineage-24.0-ksu $behind 个提交" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if ! git merge --no-edit --no-ff "refs/remotes/upstream/lineage-24.0-ksu"; then
+            conflicts=$(git diff --name-only --diff-filter=U || true)
+            other=$(printf '%s\n' "$conflicts" | grep -v '^\.github/' | sed '/^$/d' || true)
+            if [ -n "$other" ]; then
+              echo "::error::内核代码冲突，需人工处理，未推送"
+              printf '%s\n' "$conflicts"
+              git merge --abort 2>/dev/null || true
+              exit 1
+            fi
+            # .github/ 下的冲突自动取基线分支版本：工作流永远以默认分支为准，
+            # 顺带把两端 mode 不一致（100644 vs 100755）的 add/add 也一并吃掉。
+            # 注意：本仓库 .gitignore 里有 .github，必须 -f 才能进索引。
+            echo "仅工作流文件冲突，取 lineage-24.0-ksu 版本："
+            printf '%s\n' "$conflicts"
+            git checkout --theirs -- .github/ 2>/dev/null || true
+            git add -f -A .github/
+            git commit --no-edit
+          fi
+
+          after=$(git rev-parse HEAD)
+          if [ "$before" = "$after" ]; then
+            echo "already contains lineage-24.0-ksu"
+            exit 0
+          fi
+          if ! git push --quiet origin "HEAD:refs/heads/susfs-2.4-port"; then
+            echo "::error::push failed"
+            exit 1
+          fi
+          echo "pushed $(git rev-parse --short HEAD) to susfs-2.4-port"
+
+  check-versions:
+    name: 版本体检（KSU / SUSFS）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: susfs-2.4-port
+          fetch-depth: 1
+
+      - name: Report versions
+        run: |
+          set -uo pipefail
+
+          ksu_pin=$(grep -oP 'KSU_VERSION_OVERRIDE\s*:=\s*\K[0-9]+' drivers/kernelsu/Kbuild 2>/dev/null | head -1)
+          [ -z "${ksu_pin:-}" ] && ksu_pin="未固定（走 git 提交数推算）"
+
+          susfs_ver=$(grep -oP 'SUSFS_VERSION\s+"\K[^"]+' include/linux/susfs.h 2>/dev/null | head -1)
+          [ -z "${susfs_ver:-}" ] && susfs_ver="未找到"
+
+          ksu_latest=$(git ls-remote --tags --refs https://github.com/KernelSU-Next/KernelSU-Next.git 2>/dev/null \
+            | sed 's#.*refs/tags/##' | grep -E '^v[0-9]' | sort -V | tail -1)
+          [ -z "${ksu_latest:-}" ] && ksu_latest="查询失败"
+
+          susfs_up=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://github.com/simonpunk/susfs4ksu || echo timeout)
+
+          {
+            echo "## susfs-2.4-port 版本体检"
+            echo ""
+            echo "| 项 | 本地 | 上游最新 | 说明 |"
+            echo "| --- | --- | --- | --- |"
+            echo "| KernelSU-Next | KSU_VERSION_OVERRIDE = ${ksu_pin} | ${ksu_latest} | 本地是 vendored 源码（drivers/kernelsu），与上游目录结构不同，不能直接 merge |"
+            echo "| SUSFS | ${susfs_ver} | simonpunk/susfs4ksu 返回 HTTP ${susfs_up} | 2.x 是补丁式移植，需按版本手工比对 |"
+            echo ""
+            echo "> KernelSU-Next 的 ${ksu_latest} 是否对应本地 ${ksu_pin}，要用 commit 数（30000 + N + 289）核对，这里只做提示，不自动升级。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::notice::KSU pin=${ksu_pin} upstream_tag=${ksu_latest} SUSFS=${susfs_ver} susfs4ksu_http=${susfs_up}"

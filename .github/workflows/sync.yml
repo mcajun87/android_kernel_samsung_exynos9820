@@ -1,5 +1,9 @@
 name: sync-exynos9820
 
+# 上游基线同步：只负责 lineage-24.0 与 lineage-24.0-ksu 两条线。
+# susfs-2.4-port 的基线合并和 KSU/SUSFS 版本体检拆到 sync-susfs.yml，
+# 两边互不牵连——一条挂了不影响另一条变绿。
+
 on:
   schedule:
     - cron: '0 0 * * *'
@@ -9,29 +13,23 @@ permissions:
   contents: write
 
 concurrency:
-  group: sync-android-kernel-samsung-exynos9820
+  group: sync-exynos9820-base
   cancel-in-progress: false
 
 jobs:
   sync:
-    name: Merge upstream into ${{ matrix.branch }}
+    name: 同步上游 → ${{ matrix.branch }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Rocky7842 upstream -> the two lineage branches
           - branch: lineage-24.0
             upstream: https://github.com/Rocky7842/android_kernel_samsung_exynos9820.git
             upstream_branch: lineage-24.0
           - branch: lineage-24.0-ksu
             upstream: https://github.com/Rocky7842/android_kernel_samsung_exynos9820.git
-            upstream_branch: lineage-24.0-ksu
-          # susfs-2.4-port is built on top of our own -ksu branch, so merge
-          # from this repository (origin) instead of pulling Rocky7842 twice.
-          - branch: susfs-2.4-port
-            upstream: origin
             upstream_branch: lineage-24.0-ksu
     steps:
       - uses: actions/checkout@v7
@@ -39,6 +37,7 @@ jobs:
           ref: ${{ matrix.branch }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Merge upstream and push
         env:
           UPSTREAM: ${{ matrix.upstream }}
@@ -50,19 +49,14 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           refspec="+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
-          if [ "$UPSTREAM" = "origin" ]; then
-            # fetch from the checked-out repository so the job token is used
-            if ! git fetch --quiet origin "$refspec"; then
-              echo "::error::fetch origin/$UPSTREAM_BRANCH failed"
-              exit 1
-            fi
-          else
-            git remote add upstream "$UPSTREAM" 2>/dev/null || git remote set-url upstream "$UPSTREAM"
-            if ! git fetch --quiet upstream "$refspec"; then
-              echo "::error::fetch upstream/$UPSTREAM_BRANCH failed"
-              exit 1
-            fi
+          git remote add upstream "$UPSTREAM" 2>/dev/null || git remote set-url upstream "$UPSTREAM"
+          if ! git fetch --quiet upstream "$refspec"; then
+            echo "::error::fetch upstream/$UPSTREAM_BRANCH failed"
+            exit 1
           fi
+
+          behind=$(git rev-list --count "HEAD..refs/remotes/upstream/$UPSTREAM_BRANCH" 2>/dev/null || echo '?')
+          echo "落后 upstream/$UPSTREAM_BRANCH $behind 个提交" | tee -a "$GITHUB_STEP_SUMMARY"
 
           before=$(git rev-parse HEAD)
           if ! git merge --no-edit "refs/remotes/upstream/$UPSTREAM_BRANCH"; then
