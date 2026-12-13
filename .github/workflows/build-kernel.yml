@@ -83,7 +83,7 @@ jobs:
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync python3 zip
+            bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync python3 zip unzip p7zip-full
           df -h /
 
       - name: 恢复 ccache
@@ -112,26 +112,48 @@ jobs:
                 "$T/clang"
               ;;
             zyc-14|zyc-15|zyc-16)
-              # ZyCromerZ 的 clang：带 Polly/LTO，Samsung 4.14 这代社区常用
+              # ZyCromerZ 的 clang：带 Polly/LTO，Samsung 4.14 这代社区常用。
+              # 资产后缀不固定（.tar.gz / .tar.zst / .7z 都出现过），所以不猜名字，
+              # 全部下载后按实际后缀解包，再用 find 定位 bin/clang。
               major="${CLANG_CHOICE#zyc-}"
-              tag=$(gh release list -R ZyCromerZ/Clang -L 60 --json tagName \
-                      --jq "[.[] | select(.tagName | startswith(\"${major}.\"))][0].tagName")
+              tag=$(gh release list -R ZyCromerZ/Clang -L 100 --json tagName \
+                      --jq "[.[] | select(.tagName | startswith(\"${major}.\"))][0].tagName" || true)
               if [ -z "${tag:-}" ] || [ "$tag" = "null" ]; then
                 echo "::error::ZyCromerZ/Clang 找不到 ${major}.x 的 release"
-                gh release list -R ZyCromerZ/Clang -L 10
+                gh release list -R ZyCromerZ/Clang -L 10 || true
                 exit 1
               fi
               echo "ZyC release = $tag"
-              mkdir -p "$T/zc"
-              gh release download "$tag" -R ZyCromerZ/Clang -p '*.tar.gz' -D "$T/zc"
-              ls -lh "$T/zc"
-              tar -xzf "$(ls "$T"/zc/*.tar.gz | head -1)" -C "$T/zc"
-              bindir=$(dirname "$(find "$T/zc" -maxdepth 4 -type f -name clang | head -1)")
-              if [ -z "${bindir:-}" ] || [ ! -x "$bindir/clang" ]; then
-                echo "::error::解压后找不到 clang 可执行文件"
-                find "$T/zc" -maxdepth 3 | head -30
+              mkdir -p "$T/zc/pkg"
+              gh release download "$tag" -R ZyCromerZ/Clang -D "$T/zc/pkg" || {
+                echo "::error::下载 ZyC 资产失败"
+                gh release view "$tag" -R ZyCromerZ/Clang || true
+                exit 1
+              }
+              echo "--- 下载到的资产 ---"
+              ls -lh "$T/zc/pkg"
+
+              pkg=$(ls -S "$T"/zc/pkg/* 2>/dev/null | head -1)
+              echo "使用资产：$pkg"
+              case "$pkg" in
+                *.tar.gz|*.tgz)  tar -xzf "$pkg" -C "$T/zc" ;;
+                *.tar.xz|*.txz)  tar -xJf "$pkg" -C "$T/zc" ;;
+                *.tar.zst)       tar --zstd -xf "$pkg" -C "$T/zc" 2>/dev/null \
+                                   || { zstd -dc "$pkg" > "$T/zc/x.tar" && tar -xf "$T/zc/x.tar" -C "$T/zc"; } ;;
+                *.zip)           unzip -q "$pkg" -d "$T/zc" ;;
+                *.7z)            7z x -y "$pkg" -o"$T/zc" ;;
+                *)               echo "::error::不认识的资产格式：$pkg"; exit 1 ;;
+              esac
+
+              binary=$(find "$T/zc" -maxdepth 5 -type f -name clang | head -1)
+              if [ -z "${binary:-}" ]; then
+                echo "::error::解压后找不到 clang"
+                find "$T/zc" -maxdepth 3 | head -40
                 exit 1
               fi
+              bindir=$(dirname "$binary")
+              chmod -R +x "$bindir" 2>/dev/null || true
+              echo "clang bin = $bindir"
               echo "$bindir" >> "$GITHUB_PATH"
               ;;
             *)
