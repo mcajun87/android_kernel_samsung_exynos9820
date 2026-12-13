@@ -12,14 +12,12 @@ on:
   workflow_dispatch:
     inputs:
       defconfig:
-        description: "defconfig（分支里没有会自动退回 universal9820_Q_defconfig）"
+        description: "d1x 的 defconfig（仓库里真实存在）"
         required: false
         type: choice
         default: exynos9820-d1x_defconfig
         options:
           - exynos9820-d1x_defconfig
-          - universal9820_Q_defconfig
-          - universal9820_P_defconfig
       clang:
         description: "编译器工具链"
         required: false
@@ -187,8 +185,9 @@ jobs:
           export KBUILD_BUILD_HOST="github-actions"
 
           if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
-            echo "::warning::分支里没有 ${DEFCONFIG}，退回 universal9820_Q_defconfig"
-            DEFCONFIG="universal9820_Q_defconfig"
+            echo "::error::分支里没有 ${DEFCONFIG}，不自动退回（会掩盖配置错），当前可选："
+            ls arch/arm64/configs/ | sed 's/^/  /'
+            exit 1
           fi
           echo "defconfig = ${DEFCONFIG}"
 
