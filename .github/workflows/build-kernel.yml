@@ -22,12 +22,11 @@ on:
         description: "编译器工具链"
         required: false
         type: choice
-        default: aosp-r639965
+        default: aosp-r614150
         options:
-          - aosp-r639965
           - aosp-r614150
+          - aosp-r639965
           - aosp-r596125
-          - aosp-r596125-1
           - lineage-r416183b
           - zyc-14
           - zyc-15
@@ -108,23 +107,41 @@ jobs:
 
           case "$CLANG_CHOICE" in
             aosp-*)
-              # AOSP 的 prebuilts/clang/host/linux-x86 是"一个大仓库里的很多目录"，
-              # GitHub 上只有整体镜像、没有单版本的独立仓库（LineageOS/crDroid/Evolution-X
-              # 都查过，没有 clang-r596125 这类单独仓库）。所以用 googlesource 的 +archive
-              # 只取目标目录的 tar.gz，解出来就是 <dir>/bin/clang 的完整工具链。
+              # 这几个 clang 在 AOSP prebuilts/clang/host/linux-x86 的 main-kernel 分支里
+              # （main 分支只到 r547379，main-kernel 才有 r596125 / r614150 / r639965）。
+              # 仓库太大不整体克隆：先用 gitiles 的 +archive 只取目标目录，失败再稀疏克隆。
               ver="${CLANG_CHOICE#aosp-}"
-              url="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${ver}.tar.gz"
-              echo "下载 $url"
+              base="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
               mkdir -p "$T/clang"
-              if ! curl -fL --retry 3 --retry-delay 5 --connect-timeout 20 \
-                     -o "$T/clang.tar.gz" "$url"; then
-                echo "::error::从 AOSP 取 clang-${ver} 失败"
-                exit 1
+              got=0
+              for br in main-kernel main; do
+                url="$base/+archive/refs/heads/${br}/clang-${ver}.tar.gz"
+                echo "尝试 $url"
+                if curl -fL --retry 2 --retry-delay 5 --connect-timeout 20 \
+                       -o "$T/clang.tar.gz" "$url"; then
+                  if tar -xzf "$T/clang.tar.gz" -C "$T/clang"; then
+                    got=1
+                    echo "取到 clang-${ver}（分支 $br）"
+                    break
+                  fi
+                fi
+                echo "分支 $br 没取到，继续"
+              done
+
+              if [ "$got" != 1 ]; then
+                echo "::warning::archive 方式失败，改用稀疏克隆 main-kernel"
+                rm -rf "$T/clangsrc"
+                git clone --depth=1 --filter=blob:none --no-checkout -b main-kernel \
+                  "$base" "$T/clangsrc"
+                git -C "$T/clangsrc" sparse-checkout init --cone
+                git -C "$T/clangsrc" sparse-checkout set "clang-${ver}"
+                git -C "$T/clangsrc" checkout
+                rm -rf "$T/clang"
+                cp -r "$T/clangsrc/clang-${ver}" "$T/clang"
               fi
-              ls -lh "$T/clang.tar.gz"
-              tar -xzf "$T/clang.tar.gz" -C "$T/clang"
+
               if [ ! -x "$T/clang/bin/clang" ]; then
-                echo "::error::解包后没有 $T/clang/bin/clang，内容如下："
+                echo "::error::clang-${ver} 取到了但没有 bin/clang，内容如下："
                 find "$T/clang" -maxdepth 2 | head -20
                 exit 1
               fi
