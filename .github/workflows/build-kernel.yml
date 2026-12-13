@@ -1,0 +1,160 @@
+name: build-exynos9820-kernel
+
+# 云端编 d1x（Exynos 9820/9825）内核，产出 Image / System.map / vmlinux。
+# 与 sync.yml 互不影响：sync.yml 只做上游合并，这里只做编译。
+#
+# 用到的分支：
+#   susfs-2.4-port    KernelSU + SUSFS 2.4（defconfig 里 CONFIG_KSU=y、CONFIG_KSU_SUSFS*=y）
+#   lineage-24.0-ksu  KernelSU，无 SUSFS
+#
+# 触发方式：
+#   1) Actions 页面手动 Run workflow（可改 defconfig / clang 版本）
+#   2) 打 kernel-* 标签（如 kernel-20261213）
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "defconfig 文件名；分支里不存在时自动退回 universal9820_Q_defconfig"
+        required: false
+        default: exynos9820-d1x_defconfig
+      clang:
+        description: "LineageOS clang 预编译版本（仓库名后缀）"
+        required: false
+        default: clang-r383902
+  push:
+    tags:
+      - 'kernel-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build-${{ matrix.branch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        branch:
+          - susfs-2.4-port
+          - lineage-24.0-ksu
+
+    env:
+      ARCH: arm64
+      DEFCONFIG: ${{ github.event.inputs.defconfig || 'exynos9820-d1x_defconfig' }}
+      CLANG_REPO: ${{ github.event.inputs.clang || 'clang-r383902' }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+
+    steps:
+      - name: 检出 ${{ matrix.branch }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: 腾空间 + 装依赖
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync python3
+          df -h /
+
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ matrix.branch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.branch }}-
+
+      - name: 拉工具链
+        run: |
+          set -euo pipefail
+          git clone --depth=1 \
+            "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_${CLANG_REPO}" \
+            "$RUNNER_TEMP/clang"
+          git clone --depth=1 \
+            "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9" \
+            "$RUNNER_TEMP/gcc"
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -1
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/gcc/bin"   >> "$GITHUB_PATH"
+
+      - name: 打印分支信息
+        run: |
+          set -euo pipefail
+          git log -1 --format='%h %ad %s' --date=short
+          make kernelversion
+          ls arch/arm64/configs/ | grep -E '9820|9825|d1x' || true
+
+      - name: 配置 + 编译
+        run: |
+          set -euo pipefail
+          export CROSS_COMPILE="$RUNNER_TEMP/gcc/bin/aarch64-linux-android-"
+          export CLANG_TRIPLE="aarch64-linux-gnu-"
+          export CC="ccache clang"
+          export KBUILD_BUILD_USER="mcajun87"
+          export KBUILD_BUILD_HOST="github-actions"
+
+          if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
+            echo "::warning::${DEFCONFIG} 不在 ${GITHUB_REF_NAME}/${DEFCONFIG}，退回 universal9820_Q_defconfig"
+            DEFCONFIG="universal9820_Q_defconfig"
+          fi
+          echo "defconfig = ${DEFCONFIG}"
+
+          make -j"$(nproc)" O=out ARCH=arm64 "${DEFCONFIG}"
+          make -j"$(nproc)" O=out ARCH=arm64 Image
+
+      - name: 校验 KSU / SUSFS
+        run: |
+          set -uo pipefail
+          cfg=out/.config
+          for k in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_OPEN_REDIRECT; do
+            if grep -q "^${k}=y" "$cfg"; then
+              echo "[on ] ${k}=y"
+            else
+              echo "[off] ${k} 未启用"
+              case "${{ matrix.branch }}" in
+                susfs-*)
+                  if [ "$k" != "CONFIG_KSU_SUSFS" ] || grep -q '^CONFIG_KSU=y' "$cfg"; then
+                    echo "::error::${matrix.branch} 应启用 ${k}，但 .config 里没有"
+                    exit 1
+                  fi
+                  ;;
+              esac
+            fi
+          done
+          echo "--- 产物 ---"
+          ls -lh out/arch/arm64/boot/Image out/System.map out/vmlinux
+          {
+            echo "### ${GITHUB_REF_NAME} / ${{ matrix.branch }}"
+            echo ""
+            echo '```'
+            grep -E '^CONFIG_KSU|^# CONFIG_KSU' "$cfg" || echo 'no KSU config'
+            grep -E '^CONFIG_LOCALVERSION' "$cfg" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ matrix.branch }}-${{ github.run_number }}
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
+          path: |
+            out/arch/arm64/boot/Image
+            out/System.map
+            out/vmlinux
+            out/.config
