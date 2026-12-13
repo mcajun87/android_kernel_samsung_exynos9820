@@ -222,23 +222,52 @@ jobs:
 
       - name: 配置 + 编译
         run: |
-          set -euo pipefail
+          set -uo pipefail
           export CROSS_COMPILE="$RUNNER_TEMP/gcc/bin/aarch64-linux-android-"
           export CLANG_TRIPLE="aarch64-linux-gnu-"
-          export CC="ccache clang"
+          # 注意：kbuild 的 Makefile 里写死了 CC = $(CROSS_COMPILE)gcc，
+          # 环境变量 export CC 会被覆盖（上一轮就是这么退回 gcc 4.9 报"GCC 太旧"的），
+          # 所以 CC 必须以 make 参数形式传下去。
+          MK=(O=out ARCH=arm64 CC="ccache clang" CROSS_COMPILE="$CROSS_COMPILE" CLANG_TRIPLE="$CLANG_TRIPLE")
           export KBUILD_BUILD_USER="mcajun87"
           export KBUILD_BUILD_HOST="github-actions"
+
+          log="$RUNNER_TEMP/build.log"
+          : > "$log"
 
           if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
             echo "::error::分支里没有 ${DEFCONFIG}，不自动退回（会掩盖配置错），当前可选："
             ls arch/arm64/configs/ | sed 's/^/  /'
             exit 1
           fi
-          echo "defconfig = ${DEFCONFIG}"
+          echo "defconfig = ${DEFCONFIG} / clang = ${CLANG_CHOICE}"
+          clang --version | head -2
 
-          make -j"$(nproc)" O=out ARCH=arm64 "${DEFCONFIG}"
-          make -j"$(nproc)" O=out ARCH=arm64 Image \
-            2>&1 | tail -200
+          make -j"$(nproc)" "${MK[@]}" "${DEFCONFIG}" >> "$log" 2>&1
+          rc=$?
+          if [ "$rc" != 0 ]; then
+            echo "::error::defconfig 阶段失败 rc=$rc"
+            tail -120 "$log" >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
+
+          echo "开始编译 Image…"
+          make -j"$(nproc)" "${MK[@]}" Image >> "$log" 2>&1
+          rc=$?
+          if [ "$rc" != 0 ]; then
+            # 失败原因要能看见：写进 job summary（公开可见），并挑关键行打成注解
+            {
+              echo "### 编译失败 rc=$rc · defconfig=${DEFCONFIG} · clang=${CLANG_CHOICE}"
+              echo '```'
+              tail -150 "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -aE "error:|fatal error|undefined reference|No rule to make|Error [0-9]" "$log" \
+              | head -8 | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::${l}"; done
+            exit "$rc"
+          fi
+          echo "编译成功"
+          tail -20 "$log"
 
       - name: 校验 KSU / SUSFS
         run: |
