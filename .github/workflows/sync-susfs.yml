@@ -57,10 +57,11 @@ jobs:
             fi
             # .github/ 下的冲突自动取基线分支版本：工作流永远以默认分支为准，
             # 顺带把两端 mode 不一致（100644 vs 100755）的 add/add 也一并吃掉。
+            # 注意：本仓库 .gitignore 里有 .github，必须 -f 才能进索引。
             echo "仅工作流文件冲突，取 lineage-24.0-ksu 版本："
             printf '%s\n' "$conflicts"
             git checkout --theirs -- .github/ 2>/dev/null || true
-            git add -A .github/
+            git add -f -A .github/
             git commit --no-edit
           fi
 
