@@ -262,8 +262,13 @@ jobs:
               tail -150 "$log"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -aE "error:|fatal error|undefined reference|No rule to make|Error [0-9]" "$log" \
-              | head -8 | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::${l}"; done
+            # 把第一处报错及其上下文打成注解（注解在 run 页面公开可见，无需登录）
+            first=$(grep -anE "error:|错误|Error [0-9]|undefined reference|No rule|没有那个文件" "$log" \
+                      | head -1 | cut -d: -f1)
+            [ -z "${first:-}" ] && first=$(wc -l < "$log")
+            start=$(( first > 8 ? first - 8 : 1 ))
+            sed -n "${start},$(( start + 9 ))p" "$log" \
+              | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::${l}"; done
             exit "$rc"
           fi
           echo "编译成功"
