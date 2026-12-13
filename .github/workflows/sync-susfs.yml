@@ -3,10 +3,9 @@ name: sync-susfs-2.4-port
 # susfs-2.4-port 专属同步：
 #   1) 基线合并：把本仓库 lineage-24.0-ksu 合进来（2026-12 之前这一步混在 sync.yml 里，
 #      它一挂整个 sync 就红，所以拆开）；
-#   2) 版本体检：KernelSU-Next、SUSFS 用户态二进制、SUSFS 模块三者对上游，
-#      结果写进 job summary。只报不自动合并：KSU 是 vendored 源码（drivers/kernelsu，
-#      非 submodule），上游工程结构不同；SUSFS 是补丁式移植，没有可 merge 的分支。
-# 注意：所有取数都带 || true，避免外网偶发失败被 bash -e 直接打断整步。
+#   2) 版本体检：KernelSU-Next、SUSFS（内核侧 GitLab 上游）、SUSFS 用户态二进制、SUSFS 模块
+#      四路对一遍，结果写进 job summary。只报不自动合并：KSU 是 vendored 源码，
+#      SUSFS 是"GKI 分支剥离回移 4.14"的版本，两边都没有可 merge 的分支。
 
 on:
   schedule:
@@ -90,24 +89,35 @@ jobs:
       - name: Report versions
         run: |
           set -u
+          GL="https://gitlab.com/simonpunk/susfs4ksu/-/raw"
 
           ksu_pin=$(grep -oP 'KSU_VERSION_OVERRIDE\s*:=\s*\K[0-9]+' drivers/kernelsu/Kbuild 2>/dev/null | head -1 || true)
           if [ -z "${ksu_pin:-}" ]; then ksu_pin="未固定"; fi
 
-          susfs_kernel=$(grep -oP 'SUSFS_VERSION\s+"v\K[0-9.]+' include/linux/susfs.h 2>/dev/null | head -1 || true)
-          if [ -z "${susfs_kernel:-}" ]; then susfs_kernel="未找到"; fi
+          susfs_local=$(grep -oP 'SUSFS_VERSION\s+"v\K[0-9.]+' include/linux/susfs.h 2>/dev/null | head -1 || true)
+          if [ -z "${susfs_local:-}" ]; then susfs_local="未找到"; fi
 
           ksu_tag=$(git ls-remote --tags --refs https://github.com/KernelSU-Next/KernelSU-Next.git 2>/dev/null | sed 's#.*refs/tags/##' | grep -E '^v[0-9]' | sort -V | tail -1 || true)
           if [ -z "${ksu_tag:-}" ]; then ksu_tag="查询失败"; fi
 
-          bin_hdr=$(curl -sL --max-time 20 https://raw.githubusercontent.com/sidex15/susfs4ksu-binaries/main/include/susfs.h 2>/dev/null || true)
+          # SUSFS 内核侧：GitLab 的 GKI 线是唯一在推进的线，4.14 线已停更
+          gki_hdr=$(curl -sL --max-time 25 "$GL/gki-android16-6.12/kernel_patches/include/linux/susfs.h" 2>/dev/null || true)
+          susfs_gki=$(printf '%s' "$gki_hdr" | grep -m1 -oP 'SUSFS_VERSION "\Kv[0-9.]+' || true)
+          if [ -z "${susfs_gki:-}" ]; then susfs_gki="取不到"; fi
+
+          old_hdr=$(curl -sL --max-time 25 "$GL/kernel-4.14/kernel_patches/include/linux/susfs.h" 2>/dev/null || true)
+          susfs_414=$(printf '%s' "$old_hdr" | grep -m1 -oP 'SUSFS_VERSION "\Kv[0-9.]+' || true)
+          if [ -z "${susfs_414:-}" ]; then susfs_414="取不到"; fi
+
+          # SUSFS 用户态二进制：默认分支 universal-binary，头注释写明兼容到哪个内核版本
+          bin_hdr=$(curl -sL --max-time 25 https://raw.githubusercontent.com/sidex15/susfs4ksu-binaries/universal-binary/include/susfs.h 2>/dev/null || true)
           bin_max=$(printf '%s' "$bin_hdr" | grep -oP 'through v\K[0-9.]+' | head -1 || true)
           if [ -z "${bin_max:-}" ]; then bin_max="未解析"; fi
-
-          bin_sha=$(git ls-remote https://github.com/sidex15/susfs4ksu-binaries.git refs/heads/main 2>/dev/null | cut -c1-7 || true)
+          bin_sha=$(git ls-remote https://github.com/sidex15/susfs4ksu-binaries.git refs/heads/universal-binary 2>/dev/null | cut -c1-7 || true)
           if [ -z "${bin_sha:-}" ]; then bin_sha="?"; fi
 
-          mod_prop=$(curl -sL --max-time 20 https://raw.githubusercontent.com/sidex15/susfs4ksu-module/main/module.prop 2>/dev/null || true)
+          # SUSFS 模块：默认分支 v1.5.2+（main 是旧版）
+          mod_prop=$(curl -sL --max-time 25 "https://raw.githubusercontent.com/sidex15/susfs4ksu-module/v1.5.2%2B/module.prop" 2>/dev/null || true)
           mod_ver=$(printf '%s' "$mod_prop" | grep -m1 '^version=' | cut -d= -f2 || true)
           if [ -z "${mod_ver:-}" ]; then mod_ver="查询失败"; fi
 
@@ -116,19 +126,24 @@ jobs:
             echo ""
             echo "| 项 | 本地 | 上游 | 说明 |"
             echo "| --- | --- | --- | --- |"
-            echo "| KernelSU-Next | \`KSU_VERSION_OVERRIDE = ${ksu_pin}\` | 最新 tag \`${ksu_tag}\` | vendored 源码（\`drivers/kernelsu\`），与上游 \`kernel/\` 结构不同，不能 merge，升级要手工 cherry-pick |"
-            echo "| SUSFS（内核侧） | \`v${susfs_kernel}\` | 无独立内核仓库 | 2.x 是打补丁式移植，patch 随基线树走 |"
-            echo "| susfs4ksu-binaries（用户态 \`ksu_susfs\`） | — | 兼容到 \`v${bin_max}\`，main@\`${bin_sha}\` | 覆盖的是较旧内核版本，本地内核版本更高时新命令会不可用 |"
-            echo "| susfs4ksu-module（模块 addon） | — | \`${mod_ver}\` | 安装/管理用的模块壳，跟内核侧版本互不绑定 |"
+            echo "| KernelSU-Next | \`KSU_VERSION_OVERRIDE = ${ksu_pin}\` | 最新 tag \`${ksu_tag}\` | vendored 源码（\`drivers/kernelsu\`），与上游 \`kernel/\` 结构不同，升级只能手工 cherry-pick |"
+            echo "| SUSFS（内核侧） | \`${susfs_local}\` | GKI 线 \`${susfs_gki}\`；4.14 线 \`${susfs_414}\`（已停更） | 本地从 GKI 分支剥离回移而来，同版本号但实现被裁剪，不能 merge |"
+            echo "| susfs4ksu-binaries | — | 兼容 ≤ \`v${bin_max}\`，universal-binary@\`${bin_sha}\` | 覆盖的是较旧内核版本，本地版本更高时新命令会不可用 |"
+            echo "| susfs4ksu-module | — | \`${mod_ver}\` | 用户态模块壳，与内核版本独立 |"
             echo ""
-            echo "**LKM 形态**：\`Susfs4ksu-lkm\` 是把 SUSFS 做成可加载内核模块，只适用于 GKI（5.10+）。d1x 是 4.14 非 GKI，只能走内核内编译。"
+            echo "**LKM 形态**：\`Susfs4ksu-lkm\` 是把 SUSFS 做成可加载内核模块，只适用于 GKI（5.10+）。d1x 是 4.14 非 GKI，只能内核内编译。"
+            echo ""
+            echo "**4.14 与上游的关系**：GitLab 的 \`kernel-4.14\` 停在 \`${susfs_414}\`，2.x 只存在于 GKI 分支；本地 \`${susfs_local}\` 属回移版。升级流程是"取 GKI 新版补丁再回移一次"，不是等 4.14 分支。"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$bin_max" != "未解析" ] && [ "$susfs_kernel" != "未找到" ]; then
-            highest=$(printf '%s\n%s\n' "$susfs_kernel" "$bin_max" | sort -V | tail -1)
-            if [ "$highest" = "$susfs_kernel" ] && [ "$susfs_kernel" != "$bin_max" ]; then
-              echo "::warning::本地 SUSFS v${susfs_kernel} 高于上游二进制兼容上限 v${bin_max}，ksu_susfs 新命令可能不可用"
+          if [ "$susfs_gki" != "取不到" ] && [ "$susfs_local" != "未找到" ] && [ "$susfs_local" != "$susfs_gki" ]; then
+            echo "::warning::本地 SUSFS ${susfs_local} 与 GKI 上游 ${susfs_gki} 不一致，可考虑再回移一次"
+          fi
+          if [ "$bin_max" != "未解析" ] && [ "$susfs_local" != "未找到" ]; then
+            top=$(printf '%s\n%s\n' "$susfs_local" "$bin_max" | sort -V | tail -1 | tr -d v)
+            if [ "$top" = "$susfs_local" ] && [ "$susfs_local" != "$bin_max" ]; then
+              echo "::warning::本地内核 SUSFS ${susfs_local} 高于通用 ksu_susfs 二进制兼容上限 v${bin_max}，新命令可能不可用，需自编配套二进制"
             fi
           fi
-          echo "::notice::KSU pin=${ksu_pin} tag=${ksu_tag} · SUSFS kernel=${susfs_kernel} bin_max=${bin_max}(${bin_sha}) module=${mod_ver}"
+          echo "::notice::KSU pin=${ksu_pin} tag=${ksu_tag} · SUSFS local=${susfs_local} gki=${susfs_gki} legacy4.14=${susfs_414} · bin≤v${bin_max} module=${mod_ver}"
