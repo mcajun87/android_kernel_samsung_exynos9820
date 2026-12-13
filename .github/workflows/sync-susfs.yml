@@ -102,11 +102,11 @@ jobs:
 
           # SUSFS 内核侧：GitLab 的 GKI 线是唯一在推进的线，4.14 线已停更
           gki_hdr=$(curl -sL --max-time 25 "$GL/gki-android16-6.12/kernel_patches/include/linux/susfs.h" 2>/dev/null || true)
-          susfs_gki=$(printf '%s' "$gki_hdr" | grep -m1 -oP 'SUSFS_VERSION "\Kv[0-9.]+' || true)
+          susfs_gki=$(printf '%s' "$gki_hdr" | grep -m1 -oP 'SUSFS_VERSION "v?\K[0-9.]+' || true)
           if [ -z "${susfs_gki:-}" ]; then susfs_gki="取不到"; fi
 
           old_hdr=$(curl -sL --max-time 25 "$GL/kernel-4.14/kernel_patches/include/linux/susfs.h" 2>/dev/null || true)
-          susfs_414=$(printf '%s' "$old_hdr" | grep -m1 -oP 'SUSFS_VERSION "\Kv[0-9.]+' || true)
+          susfs_414=$(printf '%s' "$old_hdr" | grep -m1 -oP 'SUSFS_VERSION "v?\K[0-9.]+' || true)
           if [ -z "${susfs_414:-}" ]; then susfs_414="取不到"; fi
 
           # SUSFS 用户态二进制：默认分支 universal-binary，头注释写明兼容到哪个内核版本
@@ -127,23 +127,23 @@ jobs:
             echo "| 项 | 本地 | 上游 | 说明 |"
             echo "| --- | --- | --- | --- |"
             echo "| KernelSU-Next | \`KSU_VERSION_OVERRIDE = ${ksu_pin}\` | 最新 tag \`${ksu_tag}\` | vendored 源码（\`drivers/kernelsu\`），与上游 \`kernel/\` 结构不同，升级只能手工 cherry-pick |"
-            echo "| SUSFS（内核侧） | \`${susfs_local}\` | GKI 线 \`${susfs_gki}\`；4.14 线 \`${susfs_414}\`（已停更） | 本地从 GKI 分支剥离回移而来，同版本号但实现被裁剪，不能 merge |"
+            echo "| SUSFS（内核侧） | \`v${susfs_local}\` | GKI 线 \`v${susfs_gki}\`；4.14 线 \`v${susfs_414}\`（已停更） | 本地从 GKI 分支剥离回移而来，同版本号但实现被裁剪，不能 merge |"
             echo "| susfs4ksu-binaries | — | 兼容 ≤ \`v${bin_max}\`，universal-binary@\`${bin_sha}\` | 覆盖的是较旧内核版本，本地版本更高时新命令会不可用 |"
             echo "| susfs4ksu-module | — | \`${mod_ver}\` | 用户态模块壳，与内核版本独立 |"
             echo ""
             echo "**LKM 形态**：\`Susfs4ksu-lkm\` 是把 SUSFS 做成可加载内核模块，只适用于 GKI（5.10+）。d1x 是 4.14 非 GKI，只能内核内编译。"
             echo ""
-            echo "**4.14 与上游的关系**：GitLab 的 \`kernel-4.14\` 停在 \`${susfs_414}\`，2.x 只存在于 GKI 分支；本地 \`${susfs_local}\` 属回移版。升级流程是"取 GKI 新版补丁再回移一次"，不是等 4.14 分支。"
+            echo "**4.14 与上游的关系**：GitLab 的 \`kernel-4.14\` 停在 \`v${susfs_414}\`，2.x 只存在于 GKI 分支；本地 \`v${susfs_local}\` 属回移版。升级流程是"取 GKI 新版补丁再回移一次"，不是等 4.14 分支。"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$susfs_gki" != "取不到" ] && [ "$susfs_local" != "未找到" ] && [ "$susfs_local" != "$susfs_gki" ]; then
-            echo "::warning::本地 SUSFS ${susfs_local} 与 GKI 上游 ${susfs_gki} 不一致，可考虑再回移一次"
+            echo "::warning::本地 SUSFS v${susfs_local} 与 GKI 上游 v${susfs_gki} 不一致，可考虑再回移一次"
           fi
           if [ "$bin_max" != "未解析" ] && [ "$susfs_local" != "未找到" ]; then
             top=$(printf '%s\n%s\n' "$susfs_local" "$bin_max" | sort -V | tail -1 | tr -d v)
             if [ "$top" = "$susfs_local" ] && [ "$susfs_local" != "$bin_max" ]; then
-              echo "::warning::本地内核 SUSFS ${susfs_local} 高于通用 ksu_susfs 二进制兼容上限 v${bin_max}，新命令可能不可用，需自编配套二进制"
+              echo "::warning::本地内核 SUSFS v${susfs_local} 高于通用 ksu_susfs 二进制兼容上限 v${bin_max}，新命令可能不可用，需自编配套二进制"
             fi
           fi
           echo "::notice::KSU pin=${ksu_pin} tag=${ksu_tag} · SUSFS local=${susfs_local} gki=${susfs_gki} legacy4.14=${susfs_414} · bin≤v${bin_max} module=${mod_ver}"
