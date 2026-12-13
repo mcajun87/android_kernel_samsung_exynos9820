@@ -1,33 +1,46 @@
 name: build-exynos9820-kernel
 
-# 云端编 d1x（Exynos 9820/9825）内核，产出 Image / System.map / vmlinux。
-# 与 sync.yml 互不影响：sync.yml 只做上游合并，这里只做编译。
+# 云端编 d1x（Exynos 9820）内核，产出 Image / System.map / vmlinux / .config。
+# 与 sync*.yml 互不影响：那边只管合并上游，这里只管编译。
 #
-# 用到的分支：
-#   susfs-2.4-port    KernelSU + SUSFS 2.4（defconfig 里 CONFIG_KSU=y、CONFIG_KSU_SUSFS*=y）
-#   lineage-24.0-ksu  KernelSU，无 SUSFS
-#
-# 触发方式：
-#   1) Actions 页面手动 Run workflow（可改 defconfig / clang 版本）
-#   2) 打 kernel-* 标签（如 kernel-20261213）
+# 触发：
+#   1) Actions 页面手动 Run workflow —— 工具链、defconfig 都是点选，不用手输；
+#      发布开关打开才会建 Release，关掉只留 artifact。
+#   2) 打 kernel-* 标签 —— 视为正式发布，自动开 Release。
 
 on:
   workflow_dispatch:
     inputs:
       defconfig:
-        description: "defconfig 文件名；分支里不存在时自动退回 universal9820_Q_defconfig"
+        description: "defconfig（分支里没有会自动退回 universal9820_Q_defconfig）"
         required: false
+        type: choice
         default: exynos9820-d1x_defconfig
+        options:
+          - exynos9820-d1x_defconfig
+          - universal9820_Q_defconfig
+          - universal9820_P_defconfig
       clang:
-        description: "LineageOS clang 预编译版本（仓库名后缀）"
+        description: "编译器工具链"
         required: false
-        default: clang-r383902
+        type: choice
+        default: lineage-r416183b
+        options:
+          - lineage-r416183b
+          - zyc-14
+          - zyc-15
+          - zyc-16
+      release:
+        description: "发布 Release（关掉只上传 artifact）"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - 'kernel-*'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-kernel-${{ github.ref }}
@@ -37,7 +50,7 @@ jobs:
   build:
     name: build-${{ matrix.branch }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -47,9 +60,12 @@ jobs:
 
     env:
       ARCH: arm64
-      DEFCONFIG: ${{ github.event.inputs.defconfig || 'exynos9820-d1x_defconfig' }}
-      CLANG_REPO: ${{ github.event.inputs.clang || 'clang-r383902' }}
+      DEFCONFIG: ${{ inputs.defconfig || 'exynos9820-d1x_defconfig' }}
+      CLANG_CHOICE: ${{ inputs.clang || 'lineage-r416183b' }}
+      # 标签触发时视为正式发布
+      PUBLISH: ${{ github.event_name == 'push' && 'true' || inputs.release }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: 检出 ${{ matrix.branch }}
@@ -67,36 +83,77 @@ jobs:
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync python3
+            bc bison flex libssl-dev libelf-dev ccache lz4 zstd cpio rsync python3 zip
           df -h /
 
       - name: 恢复 ccache
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ matrix.branch }}-${{ github.sha }}
+          key: ccache-${{ matrix.branch }}-${{ env.CLANG_CHOICE }}-${{ github.sha }}
           restore-keys: |
+            ccache-${{ matrix.branch }}-${{ env.CLANG_CHOICE }}-
             ccache-${{ matrix.branch }}-
 
       - name: 拉工具链
         run: |
           set -euo pipefail
-          git clone --depth=1 \
-            "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_${CLANG_REPO}" \
-            "$RUNNER_TEMP/clang"
+          T="$RUNNER_TEMP"
           git clone --depth=1 \
             "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9" \
-            "$RUNNER_TEMP/gcc"
-          "$RUNNER_TEMP/clang/bin/clang" --version | head -1
-          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
-          echo "$RUNNER_TEMP/gcc/bin"   >> "$GITHUB_PATH"
+            "$T/gcc"
+          echo "$T/gcc/bin" >> "$GITHUB_PATH"
+
+          case "$CLANG_CHOICE" in
+            lineage-r416183b)
+              # Android 13 时代的 AOSP clang，4.14 内核最省事的一个
+              git clone --depth=1 \
+                "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b" \
+                "$T/clang"
+              ;;
+            zyc-14|zyc-15|zyc-16)
+              # ZyCromerZ 的 clang：带 Polly/LTO，Samsung 4.14 这代社区常用
+              major="${CLANG_CHOICE#zyc-}"
+              tag=$(gh release list -R ZyCromerZ/Clang -L 60 --json tagName \
+                      --jq "[.[] | select(.tagName | startswith(\"${major}.\"))][0].tagName")
+              if [ -z "${tag:-}" ] || [ "$tag" = "null" ]; then
+                echo "::error::ZyCromerZ/Clang 找不到 ${major}.x 的 release"
+                gh release list -R ZyCromerZ/Clang -L 10
+                exit 1
+              fi
+              echo "ZyC release = $tag"
+              mkdir -p "$T/zc"
+              gh release download "$tag" -R ZyCromerZ/Clang -p '*.tar.gz' -D "$T/zc"
+              ls -lh "$T/zc"
+              tar -xzf "$(ls "$T"/zc/*.tar.gz | head -1)" -C "$T/zc"
+              bindir=$(dirname "$(find "$T/zc" -maxdepth 4 -type f -name clang | head -1)")
+              if [ -z "${bindir:-}" ] || [ ! -x "$bindir/clang" ]; then
+                echo "::error::解压后找不到 clang 可执行文件"
+                find "$T/zc" -maxdepth 3 | head -30
+                exit 1
+              fi
+              echo "$bindir" >> "$GITHUB_PATH"
+              ;;
+            *)
+              echo "::error::未知工具链 ${CLANG_CHOICE}"
+              exit 1
+              ;;
+          esac
+
+      - name: 确认工具链
+        run: |
+          set -euo pipefail
+          clang --version | head -2
+          echo "--- clang 路径 ---"
+          command -v clang
+          echo "--- 选型：${CLANG_CHOICE} / defconfig ${DEFCONFIG} ---"
 
       - name: 打印分支信息
         run: |
           set -euo pipefail
           git log -1 --format='%h %ad %s' --date=short
           make kernelversion
-          ls arch/arm64/configs/ | grep -E '9820|9825|d1x' || true
+          ls arch/arm64/configs/ | grep -E '9820|d1x' || true
 
       - name: 配置 + 编译
         run: |
@@ -108,13 +165,14 @@ jobs:
           export KBUILD_BUILD_HOST="github-actions"
 
           if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
-            echo "::warning::${DEFCONFIG} 不在 ${GITHUB_REF_NAME}/${DEFCONFIG}，退回 universal9820_Q_defconfig"
+            echo "::warning::分支里没有 ${DEFCONFIG}，退回 universal9820_Q_defconfig"
             DEFCONFIG="universal9820_Q_defconfig"
           fi
           echo "defconfig = ${DEFCONFIG}"
 
           make -j"$(nproc)" O=out ARCH=arm64 "${DEFCONFIG}"
-          make -j"$(nproc)" O=out ARCH=arm64 Image
+          make -j"$(nproc)" O=out ARCH=arm64 Image \
+            2>&1 | tail -200
 
       - name: 校验 KSU / SUSFS
         run: |
@@ -137,8 +195,11 @@ jobs:
           done
           echo "--- 产物 ---"
           ls -lh out/arch/arm64/boot/Image out/System.map out/vmlinux
+          echo "KERNEL_VERSION=$(make kernelversion)" >> "$GITHUB_ENV"
           {
             echo "### ${GITHUB_REF_NAME} / ${{ matrix.branch }}"
+            echo ""
+            echo "工具链：\`${CLANG_CHOICE}\` · defconfig：\`${DEFCONFIG}\`"
             echo ""
             echo '```'
             grep -E '^CONFIG_KSU|^# CONFIG_KSU' "$cfg" || echo 'no KSU config'
@@ -149,7 +210,7 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-${{ matrix.branch }}-${{ github.run_number }}
+          name: kernel-${{ matrix.branch }}-${{ env.CLANG_CHOICE }}-${{ github.run_number }}
           if-no-files-found: error
           compression-level: 6
           retention-days: 14
@@ -158,3 +219,52 @@ jobs:
             out/System.map
             out/vmlinux
             out/.config
+
+      - name: 打刷机包
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          day=$(date +%Y%m%d)
+          name="d1x-${KERNEL_VERSION}-${{ matrix.branch }}-${CLANG_CHOICE}-${day}"
+          echo "PKG_NAME=${name}" >> "$GITHUB_ENV"
+          mkdir -p dist "$name"
+          cp out/arch/arm64/boot/Image out/System.map out/.config "$name"/
+          cat > "$name/FLASH.txt" <<EOF
+          设备：Galaxy Note10 5G（d1x / Exynos 9820）
+          分支：${{ matrix.branch }}
+          内核：${KERNEL_VERSION}
+          工具链：${CLANG_CHOICE}
+          构建：${{ github.run_number }} / ${GITHUB_SHA:0:9}
+
+          文件说明：
+            Image      —— 刷入 boot 分区（或用 AnyKernel3 打包成 zip）
+            System.map —— 调试符号表，刷机不需要
+            .config    —— 本次实际生效的内核配置
+          EOF
+          zip -9 -r "dist/${name}.zip" "$name"
+          ls -lh dist/
+
+      - name: 发布 Release
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="kernel-$(date +%Y%m%d)-${{ matrix.branch }}-${{ github.run_number }}"
+          fi
+          {
+            echo "**分支**：\`${{ matrix.branch }}\`"
+            echo "**内核版本**：\`${KERNEL_VERSION}\`"
+            echo "**工具链**：\`${CLANG_CHOICE}\`"
+            echo "**defconfig**：\`${DEFCONFIG}\`"
+            echo ""
+            echo "刷机：解压后把 \`Image\` 刷进 boot，或喂给 AnyKernel3。"
+            echo "KernelSU 管理器需与内核 KSU 版本匹配（当前 pin 见 sync-susfs 体检结果）。"
+          } > notes.md
+          gh release create "$tag" "dist/${PKG_NAME}.zip" \
+            -R "${GITHUB_REPOSITORY}" \
+            --title "${PKG_NAME}" \
+            --notes-file notes.md \
+            || gh release upload "$tag" "dist/${PKG_NAME}.zip" -R "${GITHUB_REPOSITORY}" --clobber
+          echo "released $tag" >> "$GITHUB_STEP_SUMMARY"
